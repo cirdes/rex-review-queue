@@ -287,6 +287,11 @@ fn client_id(ctx: &Ctx, refresh: bool) -> FocusResult<String> {
 /// `Ok(true)`: o app trocou para a sessão. `Ok(false)`: a sessão não existe mais. Um `select`
 /// numa sessão inexistente volta como erro interno, então quem decide é o `view`.
 fn select(ctx: &Ctx, session: &str) -> FocusResult<bool> {
+    // o app leva ~5s para recusar o `select` de uma sessão que sumiu, o que estoura o
+    // CALL_TIMEOUT e vira "Rex server unreachable"; o `view` responde na hora
+    if ctx.mux.view(session) == Err(MuxError::SessionNotFound) {
+        return Ok(false);
+    }
     let mut r = ctx.mux.select_session(&client_id(ctx, false)?, session);
     if r == Err(MuxError::ClientNotFound) {
         r = ctx.mux.select_session(&client_id(ctx, true)?, session);
@@ -760,14 +765,14 @@ mod tests {
         );
         assert_eq!(
             f.calls(),
-            ["apps", "select_session"],
+            ["apps", "view", "select_session"],
             "primeiro Enter descobre o app"
         );
         enter(&f.ctx(), &key()).unwrap();
         assert_eq!(
             f.calls(),
-            ["select_session"],
-            "com o client_id em cache: 1 chamada"
+            ["view", "select_session"],
+            "com o client_id em cache: 2 chamadas"
         );
         assert_eq!(
             f.mux.selected.borrow().last().unwrap(),
@@ -776,7 +781,7 @@ mod tests {
         assert!(f.entry().unwrap().entered_at.is_some());
         let log = std::fs::read_to_string(f.paths.tui_log_file()).unwrap();
         assert!(
-            log.lines().last().unwrap().contains("enter o/r#7 ") && log.contains("ms 1 calls"),
+            log.lines().last().unwrap().contains("enter o/r#7 ") && log.contains("ms 2 calls"),
             "{log}"
         );
     }
@@ -786,7 +791,10 @@ mod tests {
         let f = fx();
         let got = enter(&f.ctx(), &key()).unwrap();
         assert!(got.created);
-        assert_eq!(f.calls(), ["apps", "create_session", "select_session"]);
+        assert_eq!(
+            f.calls(),
+            ["apps", "create_session", "view", "select_session"]
+        );
         let e = f.entry().unwrap();
         assert_eq!(e.session_id, got.session);
         let s = f.mux.sessions.borrow();
@@ -807,7 +815,10 @@ mod tests {
         f.open_session();
         *f.client.borrow_mut() = Some("client:velho".into());
         enter(&f.ctx(), &key()).unwrap();
-        assert_eq!(f.calls(), ["select_session", "apps", "select_session"]);
+        assert_eq!(
+            f.calls(),
+            ["view", "select_session", "apps", "select_session"]
+        );
         assert_eq!(f.client.borrow().as_deref(), Some("client:mac"));
         // o app saiu de vez entre as duas chamadas: não tenta uma terceira vez
         f.mux.fail_on("select_session", MuxError::ClientNotFound);
@@ -815,7 +826,10 @@ mod tests {
             enter(&f.ctx(), &key()),
             Err(FocusError::Rex(MuxError::ClientNotFound))
         ));
-        assert_eq!(f.calls(), ["select_session", "apps", "select_session"]);
+        assert_eq!(
+            f.calls(),
+            ["view", "select_session", "apps", "select_session"]
+        );
     }
 
     #[test]
@@ -829,11 +843,12 @@ mod tests {
             f.calls(),
             [
                 "apps",
-                "select_session",
                 "view",
                 "create_session",
+                "view",
                 "select_session"
-            ]
+            ],
+            "sessão que sumiu não passa pelo select, que demora ~5s para recusar"
         );
         assert_eq!(f.entry().unwrap().session_id, got.session);
     }
@@ -849,7 +864,7 @@ mod tests {
             matches!(&e, FocusError::Rex(MuxError::Other(m)) if m == "boom"),
             "{e}"
         );
-        assert_eq!(f.calls(), ["apps", "select_session", "view"]);
+        assert_eq!(f.calls(), ["apps", "view", "select_session", "view"]);
         assert_eq!(
             f.entry().unwrap().session_id,
             "session:pr",
