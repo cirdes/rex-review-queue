@@ -13,11 +13,12 @@ pub struct Cmd {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub timeout: Duration,
+    pub env: Vec<(String, String)>,
 }
 
 impl Cmd {
     pub fn new(program: &str) -> Self {
-        Self { program: program.into(), args: vec![], cwd: None, timeout: Duration::from_secs(120) }
+        Self { program: program.into(), args: vec![], cwd: None, timeout: Duration::from_secs(120), env: vec![] }
     }
     pub fn arg(mut self, a: impl Into<String>) -> Self {
         self.args.push(a.into());
@@ -33,6 +34,10 @@ impl Cmd {
     }
     pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cwd = Some(dir.into());
+        self
+    }
+    pub fn env(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
         self
     }
     pub fn timeout(mut self, d: Duration) -> Self {
@@ -82,6 +87,7 @@ impl Runner for RealRunner {
         if let Some(dir) = &cmd.cwd {
             command.current_dir(dir);
         }
+        command.envs(cmd.env.iter().map(|(k, v)| (k, v)));
         let mut child = command.spawn().with_context(|| format!("failed to run {}", cmd.program))?;
         let mut out = child.stdout.take().expect("stdout piped");
         let mut err = child.stderr.take().expect("stderr piped");

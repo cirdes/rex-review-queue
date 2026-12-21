@@ -132,7 +132,7 @@ Comandos de apoio, que não aparecem na ajuda:
 | `rrq request sync` | Consulta o GitHub agora. |
 | `rrq request retry --pr owner/repo#123` | Roda de novo um setup que falhou, ou recria uma worktree que sumiu (só worktrees gerenciadas). |
 | `rrq request adopt --pr owner/repo#123` | Marca a worktree como sua antes de você mexer nela. |
-| `rrq request release --pr owner/repo#123` | Devolve uma worktree adotada. Só funciona se ela estiver limpa e com tudo enviado. Depois que o PR é mergeado ou fechado, commits que nunca chegaram ao origin não impedem a devolução: ficam em `refs/reviewq/backup/pr-<n>/` por 14 dias, e o resultado avisa. A sessão do PR é fechada se estiver ociosa; se estiver em uso, ela fica aberta. |
+| `rrq request release --pr owner/repo#123` | Devolve uma worktree adotada. Só funciona se ela estiver limpa e com tudo enviado. Depois que o PR é mergeado ou fechado, commits que nunca chegaram ao origin e mudanças não commitadas (arquivos alterados, apagados e novos) não impedem a devolução: ficam em `refs/reviewq/backup/pr-<n>/` por 14 dias, as mudanças num commit filho do HEAD, e o resultado avisa. Ignorados fora de `disposable_ignored` (um `.env`, por exemplo) continuam impedindo. A sessão do PR é fechada se estiver ociosa; se estiver em uso, ela fica aberta. |
 | `rrq request release-all` | Devolve todas as worktrees adotadas. As que não estão limpas ou enviadas ficam, e o resultado lista quais. |
 | `rrq daemon` | O daemon em si. Quem roda é o launchd. |
 
