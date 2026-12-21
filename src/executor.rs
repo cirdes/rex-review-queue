@@ -330,35 +330,46 @@ pub fn release(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<String> {
         crate::applog::info(&format!("{key}: {e:#}; checking against origin branches only"));
     }
     let f = facts::collect(ctx.runner, &rec.path, &repo.disposable_ignored)?;
-    // Commits fora do origin num PR já fechado: ficam só no backup ref, avisado na mensagem.
-    let mut unpushed_note = None;
+    // Estado do PR no GitHub, consultado só quando algo local depende dele.
+    let mut pr_state: Option<String> = None;
+    let mut closed = |why: &str| -> Result<String> {
+        if pr_state.is_none() {
+            let state = crate::github_extras::fetch_pr_state(ctx.runner, &key.repo, key.number)
+                .map_err(|e| anyhow::anyhow!("{key} cannot be released: {why} (could not check whether the PR is closed: {e:#})"))?;
+            pr_state = Some(state);
+        }
+        match pr_state.as_deref() {
+            Some("OPEN") => bail!("{key} cannot be released: {why} and the PR is still open"),
+            other => Ok(other.unwrap_or_default().to_lowercase()),
+        }
+    };
+    // Depois de merge ou fechamento o trabalho local quase sempre já entrou por outro caminho
+    // (squash, rebase, outro PR); com o PR aberto ele ainda pode ser pushado. Commits fora do
+    // origin e mudanças não commitadas de um PR fechado vão para o backup ref, avisado na mensagem.
+    let mut kept: Vec<String> = Vec::new();
+    let mut keep_changes = false;
     if f.exists {
-        if let Some(dirt) = f.dirt() {
-            let only_ignored = !f.op_in_progress && f.tracked.is_empty() && f.flagged.is_empty() && f.untracked.is_empty();
+        if let Some(dirt) = blocking(&f) {
+            let only_ignored = !f.op_in_progress && f.flagged.is_empty();
             let hint = if only_ignored { " (if the setup generates them, add them to disposable_ignored in the config)" } else { "" };
             bail!("{key} cannot be released: {dirt}. Commit and push, or discard, and try again{hint}");
+        }
+        if let Some(dirt) = f.dirt() {
+            let state = closed(&dirt).map_err(|e| anyhow::anyhow!("{e:#}. Commit and push, or discard, and try again"))?;
+            keep_changes = true;
+            kept.push(format!("PR {state}: uncommitted changes ({dirt})"));
         }
         if let Some(head) = &f.head {
             if !git.is_reachable_from_origin(&repo.path, head)? {
                 let short = &head[..head.len().min(8)];
-                // Depois de merge ou fechamento o trabalho local quase sempre já entrou por outro
-                // caminho (squash, rebase, outro PR); com o PR aberto ele ainda pode ser pushado.
-                match crate::github_extras::fetch_pr_state(ctx.runner, &key.repo, key.number) {
-                    Ok(state) if state != "OPEN" => {
-                        unpushed_note = Some(format!(
-                            "PR {}: commits of HEAD {short} that are not on origin are kept in refs/reviewq/backup/pr-{} for 14 days",
-                            state.to_lowercase(),
-                            key.number
-                        ));
-                    }
-                    Ok(_) => bail!("{key} cannot be released: HEAD {short} has commits that are not on origin and the PR is still open"),
-                    Err(e) => bail!(
-                        "{key} cannot be released: HEAD {short} has commits that are not on origin (could not check whether the PR is closed: {e:#})"
-                    ),
-                }
+                let state = closed(&format!("HEAD {short} has commits that are not on origin"))?;
+                kept.push(format!("PR {state}: commits of HEAD {short} that are not on origin"));
             }
         }
     }
+    let unpushed_note = (!kept.is_empty()).then(|| {
+        format!("{} are kept in refs/reviewq/backup/pr-{} for 14 days", kept.join("; "), key.number)
+    });
     if f.exists && f.head.is_none() {
         bail!("{key} cannot be released: could not read HEAD");
     }
@@ -377,7 +388,8 @@ pub fn release(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<String> {
     if again.exists != f.exists || again.head != f.head {
         bail!("{key} cannot be released: the worktree changed while it was being released");
     }
-    if let Some(dirt) = again.exists.then(|| again.dirt()).flatten() {
+    let appeared = if keep_changes { blocking(&again) } else { again.dirt() };
+    if let Some(dirt) = again.exists.then_some(appeared).flatten() {
         bail!("{key} cannot be released: {dirt} (it appeared while the release ran)");
     }
     if f.exists {
@@ -385,7 +397,15 @@ pub fn release(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<String> {
             git.backup(&repo.path, key.number, head, ctx.now)?;
         }
     }
-    discard_worktree(ctx, &repo.path, &rec.path)?;
+    if keep_changes {
+        // As mudanças viram um commit filho do HEAD; o worktree só sai depois do backup gravado.
+        let snapshot = git.snapshot_worktree(&rec.path).context("could not back up the uncommitted changes")?;
+        git.backup(&repo.path, key.number, &snapshot, ctx.now)?;
+        git.worktree_remove_force(&repo.path, &rec.path)?;
+        git.worktree_prune(&repo.path)?;
+    } else {
+        discard_worktree(ctx, &repo.path, &rec.path)?;
+    }
     let note = delete_owned_branch(&git, &repo.path, &rec)?;
     if matches!(rec.remote, Remote::Pending | Remote::Unknown) {
         state.suppressions.insert(key.to_string(), Suppression { after: rec.last_request_event_at });
@@ -407,6 +427,13 @@ pub fn release(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<String> {
         msg.push_str(&format!("; note: there are {stashes} stash(es) in the repository"));
     }
     Ok(msg)
+}
+
+/// O que impede a devolução mesmo com o PR fechado: operação git em andamento, arquivos com
+/// skip-worktree/assume-unchanged e ignorados fora da lista descartável. Arquivos alterados e
+/// novos não entram: com o PR fechado eles vão para o backup ref.
+fn blocking(f: &Facts) -> Option<String> {
+    Facts { tracked: vec![], untracked: vec![], ..f.clone() }.dirt()
 }
 
 pub fn run_op(ctx: &Ctx, state: &mut State, op: &Op) -> Result<Option<String>> {
@@ -1000,6 +1027,71 @@ mod tests {
             assert!(!backups.trim().is_empty(), "local commit must stay in a backup ref");
             assert!(s.alerts.iter().any(|a| a.message.contains("refs/reviewq/backup/pr-7")), "{:?}", s.alerts);
         }
+    }
+
+    #[test]
+    fn release_of_closed_pr_keeps_uncommitted_changes_only_in_backup() {
+        for pr_state in ["MERGED", "CLOSED"] {
+            let fx = fixture(BRANCH);
+            let cfg = config(&fx, "true");
+            let (mux, paths) = env(&fx);
+            let runner = GhOnFake::new();
+            let ctx = Ctx { cfg: &cfg, runner: &runner, worktrees: &GitWorktrees::new(&RealRunner), mux: &mux, paths: &paths, now: Utc::now() };
+            let (mut s, key) = creating(&fx, &cfg);
+            let path = ready(&ctx, &mut s, &key);
+            let head = git(&path, &["rev-parse", "HEAD"]);
+            std::fs::write(path.join("feature.txt"), "mexi\n").unwrap();
+            std::fs::write(path.join("novo.txt"), "novo\n").unwrap();
+            std::fs::remove_file(path.join("README")).unwrap();
+            git(&path, &["add", "novo.txt"]);
+            adopt(&mut s, &key);
+            runner.pr_state(pr_state);
+            let msg = release(&ctx, &mut s, &key).unwrap();
+            assert!(msg.contains("uncommitted changes") && msg.contains("refs/reviewq/backup/pr-7"), "{msg}");
+            assert!(!path.exists());
+            assert!(s.get(&key).is_none());
+            let refs = git(&fx.clone, &["for-each-ref", "--format=%(objectname)", "refs/reviewq/backup/pr-7/"]);
+            let snap = refs.lines().find(|r| *r != head).expect("backup of the local changes");
+            assert_eq!(git(&fx.clone, &["rev-parse", &format!("{snap}^")]), head);
+            assert_eq!(git(&fx.clone, &["show", &format!("{snap}:feature.txt")]), "mexi");
+            assert_eq!(git(&fx.clone, &["show", &format!("{snap}:novo.txt")]), "novo");
+            assert_eq!(git(&fx.clone, &["ls-tree", "--name-only", snap, "README"]), "");
+        }
+    }
+
+    #[test]
+    fn release_of_open_pr_refuses_uncommitted_changes() {
+        let fx = fixture(BRANCH);
+        let cfg = config(&fx, "true");
+        let (mux, paths) = env(&fx);
+        let runner = GhOnFake::new();
+        let ctx = Ctx { cfg: &cfg, runner: &runner, worktrees: &GitWorktrees::new(&RealRunner), mux: &mux, paths: &paths, now: Utc::now() };
+        let (mut s, key) = creating(&fx, &cfg);
+        let path = ready(&ctx, &mut s, &key);
+        std::fs::write(path.join("feature.txt"), "mexi\n").unwrap();
+        adopt(&mut s, &key);
+        runner.pr_state("OPEN");
+        let err = release(&ctx, &mut s, &key).unwrap_err().to_string();
+        assert!(err.contains("feature.txt") && err.contains("still open"), "{err}");
+        assert_eq!(std::fs::read_to_string(path.join("feature.txt")).unwrap(), "mexi\n");
+    }
+
+    #[test]
+    fn release_of_closed_pr_still_refuses_foreign_ignored_files() {
+        let fx = fixture(BRANCH);
+        let cfg = config(&fx, "true");
+        let (mux, paths) = env(&fx);
+        let runner = GhOnFake::new();
+        let ctx = Ctx { cfg: &cfg, runner: &runner, worktrees: &GitWorktrees::new(&RealRunner), mux: &mux, paths: &paths, now: Utc::now() };
+        let (mut s, key) = creating(&fx, &cfg);
+        let path = ready(&ctx, &mut s, &key);
+        std::fs::write(path.join("feature.txt"), "mexi\n").unwrap();
+        std::fs::write(path.join(".env"), "SEGREDO=1").unwrap();
+        adopt(&mut s, &key);
+        runner.pr_state("MERGED");
+        let err = release(&ctx, &mut s, &key).unwrap_err().to_string();
+        assert!(err.contains(".env") && err.contains("disposable_ignored"), "{err}");
+        assert!(path.join(".env").exists());
     }
 
     #[test]

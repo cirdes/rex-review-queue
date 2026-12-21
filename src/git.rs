@@ -22,14 +22,42 @@ impl<'a> Git<'a> {
     }
 
     pub fn raw(&self, dir: &Path, args: &[&str], timeout_secs: u64) -> Result<Output> {
+        self.raw_env(dir, args, &[], timeout_secs)
+    }
+
+    fn raw_env(&self, dir: &Path, args: &[&str], env: &[(&str, &str)], timeout_secs: u64) -> Result<Output> {
         let base = if self.no_optional_locks { Cmd::new("git").arg("--no-optional-locks") } else { Cmd::new("git") };
-        self.runner.run(
-            &base
-                .arg("-C")
-                .arg(dir.to_string_lossy())
-                .args(args.iter().copied())
-                .timeout(Duration::from_secs(timeout_secs)),
-        )
+        let cmd = env.iter().fold(base, |c, (k, v)| c.env(k, *v));
+        self.runner.run(&cmd.arg("-C").arg(dir.to_string_lossy()).args(args.iter().copied()).timeout(Duration::from_secs(timeout_secs)))
+    }
+
+    fn ok_env(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+        let out = self.raw_env(dir, args, env, 600)?;
+        if !out.success() {
+            bail!("git {} failed: {}", args.join(" "), out.stderr.trim());
+        }
+        Ok(out.stdout.trim_end().to_string())
+    }
+
+    /// Grava num commit, filho do HEAD, o que o worktree tem fora do HEAD: arquivos alterados,
+    /// apagados e novos que o .gitignore não esconde. Usa um index temporário, então não mexe no
+    /// index nem nos arquivos do worktree. Devolve o sha do commit.
+    pub fn snapshot_worktree(&self, wt: &Path) -> Result<String> {
+        let index = PathBuf::from(self.ok(wt, &["rev-parse", "--absolute-git-dir"])?).join("rrq-snapshot-index");
+        let _ = std::fs::remove_file(&index);
+        let index_str = index.to_string_lossy().to_string();
+        let env = [("GIT_INDEX_FILE", index_str.as_str())];
+        let result = (|| {
+            self.ok_env(wt, &["read-tree", "HEAD"], &env)?;
+            self.ok_env(wt, &["add", "-A"], &env)?;
+            let tree = self.ok_env(wt, &["write-tree"], &env)?;
+            self.ok(
+                wt,
+                &["-c", "user.name=rrq", "-c", "user.email=rrq@localhost", "commit-tree", &tree, "-p", "HEAD", "-m", "rrq: local changes kept on release"],
+            )
+        })();
+        let _ = std::fs::remove_file(&index);
+        result
     }
 
     pub fn ok(&self, dir: &Path, args: &[&str]) -> Result<String> {
@@ -161,6 +189,11 @@ impl<'a> Git<'a> {
     /// Sem --force: o git recusa worktree com alteração ou arquivo não rastreado.
     pub fn worktree_remove(&self, repo: &Path, path: &Path) -> Result<()> {
         self.ok(repo, &["worktree", "remove", &path.to_string_lossy()]).map(|_| ())
+    }
+
+    /// Remove a worktree mesmo com mudanças locais. Só para quando elas já estão num backup ref.
+    pub fn worktree_remove_force(&self, repo: &Path, path: &Path) -> Result<()> {
+        self.ok(repo, &["worktree", "remove", "--force", &path.to_string_lossy()]).map(|_| ())
     }
 
     pub fn worktree_prune(&self, repo: &Path) -> Result<()> {
