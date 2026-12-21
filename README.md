@@ -25,7 +25,7 @@ O daemon e o painel rodam no macmini e falam com o servidor Rex de lá pelo CLI 
 
 ## Como funciona
 
-- **O que entra na fila.** PRs em que a sua review foi pedida diretamente. Ficam de fora os drafts (entram quando saem de draft), os PRs de forks e os pedidos feitos só a um time do qual você faz parte.
+- **O que entra na fila.** PRs em que a sua review foi pedida diretamente. Ficam de fora os drafts (entram quando saem de draft) e os pedidos feitos só a um time do qual você faz parte. PR de fork entra numa branch local `pr/<n>`, buscada de `refs/pull/<n>/head` e sem upstream, porque a branch do autor vive no fork.
 - **Consulta.** O daemon consulta o GitHub pelo `gh` a cada `poll_interval_secs` (60 s por padrão).
 - **Pedido novo.** Cria uma worktree na branch do PR e roda os passos de setup. Cada passo tem timeout próprio, e a saída vai para um log por PR, com segredos mascarados. A sessão do Rex não é criada aqui: ela nasce no primeiro Enter ou `c` no painel.
 - **Commits novos.** A worktree é atualizada com `git reset --keep`, que se recusa a sobrescrever mudanças locais.
@@ -364,5 +364,5 @@ Estes passos ficam fora do repo e são feitos uma vez, à mão:
 - **Painel fechado ou caído:** os avisos não chegam ao MacBook até você abrir o painel de novo.
 - **Job em background num shell:** morre quando a sessão é fechada, porque a regra de sessão em uso só olha o foreground. O Herdr fazia o mesmo.
 - **Sessão em uso por muito tempo:** a worktree não é removida enquanto isso. O painel mostra há quanto tempo.
-- **Código de PR controla o app do MacBook:** o setup roda scripts dos PRs com o mesmo usuário do servidor Rex e, por isso, consegue falar com o app do MacBook. Os PRs são de colegas e os de forks são ignorados.
+- **Código de PR controla o app do MacBook:** o setup roda scripts dos PRs com o mesmo usuário do servidor Rex e, por isso, consegue falar com o app do MacBook. Isso vale também para PRs de fork, que podem vir de qualquer pessoa: basta alguém de fora pedir a sua review para o setup rodar o código dele assim que o daemon vê o pedido.
 - **Rex em preview:** uma atualização do Rex pode mudar a API. O daemon e o `doctor` conferem a API revision mínima, e os testes usam respostas capturadas da revision 24.

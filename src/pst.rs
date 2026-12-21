@@ -211,6 +211,7 @@ mod tests {
             author: "a".into(),
             url: String::new(),
             head_ref: "b".into(),
+            fork: false,
             base_ref: String::new(),
             synced_base: None,
             remote: Remote::Pending,

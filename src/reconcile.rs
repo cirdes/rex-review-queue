@@ -87,11 +87,10 @@ fn reconcile_repo(s: &mut State, ops: &mut Vec<Op>, repo: &str, prs: &[PendingPr
     st.error = None;
     st.since = None;
     st.last_sync = Some(input.now);
-    st.forks = prs.iter().filter(|p| p.is_fork).map(|p| p.number).collect();
+    st.forks.clear();
 
     let pending: BTreeMap<String, &PendingPr> = prs
         .iter()
-        .filter(|p| !p.is_fork)
         .map(|p| (PrKey::new(repo, p.number).to_string(), p))
         .collect();
 
@@ -184,6 +183,11 @@ fn reconcile_repo(s: &mut State, ops: &mut Vec<Op>, repo: &str, prs: &[PendingPr
     }
 }
 
+/// Branch local de um PR de fork, a mesma ref que `Git::fetch_pull_head` grava em `origin/`.
+pub fn fork_branch(number: u64) -> String {
+    format!("pr/{number}")
+}
+
 fn new_record(p: &PendingPr, input: &Input) -> PrRecord {
     let key = PrKey::new(&p.repo, p.number);
     PrRecord {
@@ -192,7 +196,8 @@ fn new_record(p: &PendingPr, input: &Input) -> PrRecord {
         title: p.title.clone(),
         author: p.author.clone(),
         url: p.url.clone(),
-        head_ref: p.head_ref.clone(),
+        head_ref: if p.is_fork { fork_branch(p.number) } else { p.head_ref.clone() },
+        fork: p.is_fork,
         base_ref: p.base_ref.clone(),
         synced_base: None,
         remote: Remote::Pending,
@@ -308,13 +313,16 @@ mod tests {
     }
 
     #[test]
-    fn forks_are_listed_not_tracked() {
+    fn forks_are_tracked_on_a_pr_branch() {
         let mut p = pr(8, "f");
         p.is_fork = true;
+        p.head_ref = "main".into();
         let (s, ops) = run(&State::default(), &snap(vec![p]), &BTreeMap::new());
-        assert!(ops.is_empty());
-        assert!(s.get(&key(8)).is_none());
-        assert_eq!(s.repos[REPO].forks, vec![8]);
+        assert_eq!(ops, vec![Op::Create(key(8))]);
+        let rec = s.get(&key(8)).unwrap();
+        assert!(rec.fork);
+        assert_eq!(rec.head_ref, "pr/8");
+        assert!(s.repos[REPO].forks.is_empty());
     }
 
     #[test]

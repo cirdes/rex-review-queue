@@ -42,9 +42,6 @@ pub fn render_at(state: &State, now: DateTime<Utc>, remove_grace: Duration, repo
         if !st.ok {
             out.push_str(&format!("! {repo}: {}\n", st.error.as_deref().unwrap_or("error")));
         }
-        if !st.forks.is_empty() {
-            out.push_str(&format!("! {repo}: fork PRs ignored {:?}\n", st.forks));
-        }
     }
     let stacks = crate::stacks::labels(state);
     for r in state.prs.values() {

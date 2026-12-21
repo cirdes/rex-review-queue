@@ -1,7 +1,8 @@
 //! Pilhas de PRs (stacked PRs): um PR está empilhado quando sua base é a branch de outro PR
 //! aberto do mesmo repo. Os nós vêm dos PRs abertos coletados pelo daemon (`state.open_prs`),
 //! completados pelos PRs da fila; sem coleta ainda, só a fila entra e a pilha fica parcial.
-//! PR de fork não entra (a coleta já o descarta) e PR cuja head é a branch padrão do repo
+//! PR de fork não entra (a coleta já o descarta; na fila ele usa a branch local `pr/<n>`, que
+//! nenhum PR tem como base) e PR cuja head é a branch padrão do repo
 //! (release `main` → `production`) não abre pilha: senão todo PR para `main` viraria filho dele.
 
 use crate::state::{PrKey, Remote, State};
