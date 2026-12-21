@@ -95,7 +95,12 @@ pub struct PrRecord {
     pub title: String,
     pub author: String,
     pub url: String,
+    /// Branch local do worktree. Num PR de fork é `pr/<n>`, porque a branch do autor vive no
+    /// fork e o nome dela (muitas vezes `main`) colidiria com as branches do clone.
     pub head_ref: String,
+    /// PR aberto a partir de um fork: o head vem de `refs/pull/<n>/head`, não de `origin/<branch>`.
+    #[serde(default)]
+    pub fork: bool,
     /// Branch alvo do PR segundo o GitHub (vazio em estado de antes deste campo).
     #[serde(default)]
     pub base_ref: String,
@@ -220,6 +225,7 @@ pub struct RepoStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub since: Option<DateTime<Utc>>,
+    /// Legado: PRs de fork que ficavam de fora da fila. Hoje eles entram e o campo fica vazio.
     #[serde(default)]
     pub forks: Vec<u64>,
     #[serde(default)]
@@ -379,6 +385,7 @@ impl PrRecord {
             author: "ana".into(),
             url: format!("https://github.com/{repo}/pull/{number}"),
             head_ref: head_ref.into(),
+            fork: false,
             base_ref: "main".into(),
             synced_base: Some("main".into()),
             remote: Remote::Pending,

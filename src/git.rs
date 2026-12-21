@@ -75,14 +75,15 @@ impl<'a> Git<'a> {
         Ok(())
     }
 
-    /// Busca o head publicado pelo GitHub em `refs/pull/<n>/head` (sobrevive ao squash merge).
-    pub fn fetch_pull_head(&self, repo: &Path, number: u64) -> Result<()> {
+    /// Busca o head publicado pelo GitHub em `refs/pull/<n>/head` (sobrevive ao squash merge e
+    /// é o único caminho para o head de um PR de fork) e devolve o sha obtido.
+    pub fn fetch_pull_head(&self, repo: &Path, number: u64) -> Result<String> {
         let refspec = format!("+refs/pull/{number}/head:refs/remotes/origin/pr/{number}");
         let out = self.raw(repo, &["fetch", "--no-tags", "origin", &refspec], 600)?;
         if !out.success() {
             bail!("git fetch pull/{number}/head failed: {}", out.stderr.trim());
         }
-        Ok(())
+        self.ok(repo, &["rev-parse", &format!("refs/remotes/origin/pr/{number}")])
     }
 
     pub fn ref_sha(&self, dir: &Path, refname: &str) -> Result<Option<String>> {
@@ -92,6 +93,11 @@ impl<'a> Git<'a> {
 
     pub fn set_upstream(&self, wt: &Path, branch: &str) -> Result<()> {
         self.ok(wt, &["branch", &format!("--set-upstream-to=origin/{branch}"), branch]).map(|_| ())
+    }
+
+    /// Tira o upstream que o `worktree add` liga sozinho ao partir de uma ref de `origin/`.
+    pub fn unset_upstream(&self, wt: &Path, branch: &str) -> Result<()> {
+        self.ok(wt, &["branch", "--unset-upstream", branch]).map(|_| ())
     }
 
     /// Move o checkout para `target`; aborta se fosse sobrescrever alteração local.

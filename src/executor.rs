@@ -36,6 +36,16 @@ fn record<'s>(state: &'s mut State, key: &PrKey) -> Result<&'s mut PrRecord> {
     state.get_mut(key).with_context(|| format!("{key} is not in the state"))
 }
 
+/// Traz o head do PR para `origin/<head_ref>` e devolve o sha. A branch de um fork não existe
+/// no origin, então o head vem de `refs/pull/<n>/head`, gravado em `origin/pr/<n>`.
+fn fetch_head(git: &Git, repo: &Path, rec: &PrRecord) -> Result<String> {
+    if rec.fork {
+        git.fetch_pull_head(repo, rec.key.number)
+    } else {
+        git.fetch_branch(repo, &rec.head_ref)
+    }
+}
+
 pub fn create(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<()> {
     let repo = ctx.repo(key)?;
     let git = ctx.git();
@@ -43,7 +53,7 @@ pub fn create(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<()> {
     if rec.phase != Phase::Creating {
         return Ok(());
     }
-    let sha = git.fetch_branch(&repo.path, &rec.head_ref)?;
+    let sha = fetch_head(&git, &repo.path, rec)?;
     if sha != rec.observed_head_sha {
         return Ok(()); // GitHub e remoto ainda não concordam; o próximo ciclo resolve
     }
@@ -66,7 +76,10 @@ pub fn create(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<()> {
     rec.managed_sha = Some(sha);
     rec.phase = Phase::Preparing;
     rec.warning = None;
-    if let Err(e) = git.set_upstream(&rec.path, &rec.head_ref) {
+    // A branch de um fork não está no origin; `origin/pr/<n>` é só uma cópia do head, e um
+    // upstream nela faria `git pull`/`push` mirarem uma `pr/<n>` que não existe no origin.
+    let upstream = if rec.fork { git.unset_upstream(&rec.path, &rec.head_ref) } else { git.set_upstream(&rec.path, &rec.head_ref) };
+    if let Err(e) = upstream {
         rec.warning = Some(format!("upstream not configured: {e:#}"));
     }
     // Falha aqui não desfaz o worktree: o SyncBase do próximo ciclo tenta de novo.
@@ -112,14 +125,13 @@ fn sync_base_of(git: &Git, repo: &Path, rec: &mut PrRecord) -> Result<Option<Str
 pub fn update(ctx: &Ctx, state: &mut State, key: &PrKey) -> Result<()> {
     let repo = ctx.repo(key)?;
     let git = ctx.git();
-    let (head_ref, path, observed, managed) = {
+    let (sha, path, observed, managed) = {
         let r = state.get(key).with_context(|| format!("{key} is not in the state"))?;
         if r.ownership != Ownership::Managed {
             return Ok(());
         }
-        (r.head_ref.clone(), r.path.clone(), r.observed_head_sha.clone(), r.managed_sha.clone())
+        (fetch_head(&git, &repo.path, r)?, r.path.clone(), r.observed_head_sha.clone(), r.managed_sha.clone())
     };
-    let sha = git.fetch_branch(&repo.path, &head_ref)?;
     if sha != observed || managed.as_deref() == Some(sha.as_str()) {
         return Ok(());
     }
@@ -469,6 +481,52 @@ mod tests {
         assert_eq!(rec.workspace_id, None, "o workspace deixa de nascer junto com a worktree");
         assert_eq!(git(&rec.path, &["rev-parse", "--abbrev-ref", "@{u}"]), "origin/feat/x");
         assert_eq!(git(&rec.path, &["rev-parse", "--abbrev-ref", "HEAD"]), BRANCH);
+    }
+
+    /// PR de fork: a branch do autor não existe no origin, só `refs/pull/7/head` (como no GitHub).
+    fn creating_fork(fx: &Fixture, cfg: &Config) -> (State, PrKey) {
+        let (mut s, key) = creating(fx, cfg);
+        git(&fx.remote, &["update-ref", "refs/pull/7/head", &fx.remote_sha(BRANCH)]);
+        git(&fx.remote, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
+        let rec = s.get_mut(&key).unwrap();
+        rec.fork = true;
+        rec.head_ref = crate::reconcile::fork_branch(7);
+        (s, key)
+    }
+
+    #[test]
+    fn create_builds_fork_worktree_from_pull_head_without_upstream() {
+        let fx = fixture(BRANCH);
+        let cfg = config(&fx, "true");
+        let (mux, paths) = env(&fx);
+        let ctx = Ctx { cfg: &cfg, runner: &RealRunner, worktrees: &GitWorktrees::new(&RealRunner), mux: &mux, paths: &paths, now: Utc::now() };
+        let (mut s, key) = creating_fork(&fx, &cfg);
+        let sha = s.get(&key).unwrap().observed_head_sha.clone();
+        create(&ctx, &mut s, &key).unwrap();
+        let rec = s.get(&key).unwrap();
+        assert_eq!(rec.phase, Phase::Preparing);
+        assert_eq!(rec.warning, None);
+        assert_eq!(rec.managed_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(git(&rec.path, &["rev-parse", "--abbrev-ref", "HEAD"]), "pr/7");
+        assert_eq!(git(&rec.path, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(git(&rec.path, &["config", "--default", "", "--get", "branch.pr/7.remote"]), "");
+    }
+
+    #[test]
+    fn update_follows_new_fork_commits() {
+        let fx = fixture(BRANCH);
+        let cfg = config(&fx, "true");
+        let (mux, paths) = env(&fx);
+        let ctx = Ctx { cfg: &cfg, runner: &RealRunner, worktrees: &GitWorktrees::new(&RealRunner), mux: &mux, paths: &paths, now: Utc::now() };
+        let (mut s, key) = creating_fork(&fx, &cfg);
+        let path = ready(&ctx, &mut s, &key);
+        let new = fx.author_push(BRANCH, "feature.txt", "b\n");
+        git(&fx.remote, &["update-ref", "refs/pull/7/head", &new]);
+        git(&fx.remote, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
+        s.get_mut(&key).unwrap().observed_head_sha = new.clone();
+        update(&ctx, &mut s, &key).unwrap();
+        assert_eq!(s.get(&key).unwrap().managed_sha.as_deref(), Some(new.as_str()));
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), new);
     }
 
     /// PR `head` contra `base`, pronto para o create.
